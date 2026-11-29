@@ -29,6 +29,11 @@ Python environment and it does not download dependencies. Python 3.9/3.10
 also requires a `tomli` wheel. A production package still requires a signed
 wheel baseline and package-signing policy.
 
+This development archive includes an Ubuntu 22.04 x86_64 / CPython 3.10
+wheelhouse baseline: cryptography 41.0.7, cffi 2.1.1, pycparser 3.11, and
+tomli 2.5.0. Ubuntu 24.04, Rocky Linux, other architectures, and other Python
+ABIs require a separately validated wheelhouse supplied with `--wheelhouse`.
+
 ## Installation
 
 For a Central-generated server-specific bundle, the protected registration,

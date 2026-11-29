@@ -33,6 +33,7 @@ from .models import (
 from .module_runner import ExecutionPlan, ModuleExecutionError, ModuleRunner
 from .os_detect import detect_os
 from .outbox import OutboxError, OutboxStore
+from .privileged_check_client import PrivilegedCheckClient
 from .token_store import TokenStore, TokenStoreError
 
 LOGGER = logging.getLogger(__name__)
@@ -238,7 +239,11 @@ class Agent:
                         self._run_check_task(
                             task,
                             execution_plan,
-                            ModuleRunner(manifest, os_info),
+                            ModuleRunner(
+                                manifest,
+                                os_info,
+                                PrivilegedCheckClient(),
+                            ),
                             outbox,
                             client,
                             credential,

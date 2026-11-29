@@ -610,7 +610,7 @@ class LocalPreflight:
         )
         return disk, clock
 
-    def _probe_helper(self) -> ProbeResult:
+    def _probe_helper(self, expected_gid: int | None) -> ProbeResult:
         helper = self._path("/usr/libexec/os-guard-check-helper")
         if not helper.exists():
             return _result(
@@ -618,12 +618,120 @@ class LocalPreflight:
                 "PENDING",
                 "privileged CHECK Helper is not installed and privileged CHECK remains disabled",
             )
+        service = self._path(
+            "/etc/systemd/system/os-guard-check-helper.service"
+        )
+        socket_unit = self._path(
+            "/etc/systemd/system/os-guard-check-helper.socket"
+        )
+        enabled = self._path(
+            "/etc/systemd/system/sockets.target.wants/"
+            "os-guard-check-helper.socket"
+        )
+        try:
+            trusted_python = tuple(
+                self._path(f"/opt/os-guard-agent/src/os_guard_agent/{name}")
+                for name in (
+                    "check_result_validation.py",
+                    "privileged_check.py",
+                    "privileged_check_executor.py",
+                    "privileged_check_ipc.py",
+                    "privileged_check_server.py",
+                )
+            )
+            targets = (
+                (helper, 0o755),
+                (service, 0o644),
+                (socket_unit, 0o644),
+            ) + tuple((path, 0o644) for path in trusted_python)
+            for path, expected_mode in targets:
+                if (
+                    self._has_symlink_component(path)
+                    or path.is_symlink()
+                    or not path.is_file()
+                ):
+                    raise OSError
+                metadata = os.stat(path, follow_symlinks=False)
+                if (
+                    self.options.enforce_permissions
+                    and stat.S_IMODE(metadata.st_mode) != expected_mode
+                ):
+                    raise OSError
+                if self.options.enforce_ownership and metadata.st_uid != 0:
+                    raise OSError
+            if not enabled.exists():
+                raise OSError
+            helper_text = helper.read_text(encoding="utf-8")
+            service_text = service.read_text(encoding="utf-8")
+            socket_text = socket_unit.read_text(encoding="utf-8")
+            if "-m os_guard_agent.privileged_check_server" not in helper_text:
+                raise OSError
+            for required in (
+                "User=root",
+                "NoNewPrivileges=true",
+                "CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN",
+                "PrivateNetwork=false",
+                "PrivateTmp=false",
+                "ProtectSystem=strict",
+                "ProtectHome=read-only",
+                "ProtectKernelModules=false",
+                "ProtectProc=invisible",
+                "PrivateDevices=true",
+                "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6",
+            ):
+                if required not in service_text:
+                    raise OSError
+            for required in (
+                "ListenStream=/run/os-guard-check-helper/check.sock",
+                "SocketUser=root",
+                "SocketGroup=osguard",
+                "SocketMode=0660",
+                "DirectoryMode=0755",
+            ):
+                if required not in socket_text:
+                    raise OSError
+            if self.live_root:
+                if (
+                    not enabled.is_symlink()
+                    or enabled.resolve(strict=True)
+                    != socket_unit.resolve(strict=True)
+                ):
+                    raise OSError
+                runtime_directory = Path("/run/os-guard-check-helper")
+                runtime_socket = Path(
+                    "/run/os-guard-check-helper/check.sock"
+                )
+                directory_metadata = os.stat(
+                    runtime_directory,
+                    follow_symlinks=False,
+                )
+                metadata = os.stat(runtime_socket, follow_symlinks=False)
+                if (
+                    runtime_directory.is_symlink()
+                    or not stat.S_ISDIR(directory_metadata.st_mode)
+                    or stat.S_IMODE(directory_metadata.st_mode) != 0o755
+                    or directory_metadata.st_uid != 0
+                    or runtime_socket.parent != runtime_directory
+                    or runtime_socket.is_symlink()
+                    or not stat.S_ISSOCK(metadata.st_mode)
+                    or stat.S_IMODE(metadata.st_mode) != 0o660
+                    or metadata.st_uid != 0
+                    or expected_gid is None
+                    or metadata.st_gid != expected_gid
+                ):
+                    raise OSError
+        except (OSError, UnicodeError):
+            return _result(
+                "LOCAL_PRIVILEGED_HELPER",
+                "FAIL",
+                "privileged CHECK Helper files, isolation, or socket are not trusted",
+                blocking=True,
+                administrator_required=True,
+            )
         return _result(
             "LOCAL_PRIVILEGED_HELPER",
-            "FAIL",
-            "an unapproved privileged Helper is present",
-            blocking=True,
-            administrator_required=True,
+            "PASS",
+            "approved allowlisted privileged CHECK Helper is installed",
         )
 
     def run(self) -> PreflightReport:
@@ -677,7 +785,7 @@ class LocalPreflight:
             )
         )
         probes.extend(self._probe_disk_and_time(state_path))
-        probes.append(self._probe_helper())
+        probes.append(self._probe_helper(expected_gid))
         if any(probe.blocking and probe.status == "FAIL" for probe in probes):
             status = "FAILED"
         elif any(probe.status in {"PENDING", "WARNING", "NOT_TESTED"} for probe in probes):

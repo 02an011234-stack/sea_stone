@@ -38,9 +38,14 @@ DOCUMENT_FILES = (
 )
 PACKAGING_FILES = (
     Path("packaging/systemd/os-guard-agent.service"),
+    Path("packaging/systemd/os-guard-check-helper.service"),
+    Path("packaging/systemd/os-guard-check-helper.socket"),
     Path("packaging/unix/os-guard-agent"),
+    Path("packaging/unix/os-guard-check-helper"),
     Path("packaging/unix/os-guard-preflight"),
     Path("packaging/runtime-requirements.txt"),
+    Path("packaging/wheelhouse-ubuntu22-py310-x86_64.txt"),
+    Path("packaging/wheelhouse-ubuntu22-py310-x86_64.sha256"),
     Path("config/agent.toml.example"),
 )
 

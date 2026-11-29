@@ -10,8 +10,17 @@ from pathlib import Path
 from unittest.mock import patch
 
 from os_guard_agent.manifest import ManifestError, load_manifest
-from os_guard_agent.models import Action, OsInfo, Task, TaskAuthorization
-from os_guard_agent.module_runner import ModuleRunner
+from os_guard_agent.models import (
+    Action,
+    CheckResult,
+    OsInfo,
+    ResultStatus,
+    ReviewState,
+    Task,
+    TaskAuthorization,
+)
+from os_guard_agent.module_runner import ModuleOutputError, ModuleRunner
+from os_guard_agent.privileged_check import ALLOWED_CHECK_ITEMS
 
 
 PROJECT_MANIFEST = Path(__file__).parents[1] / "modules" / "manifest.json"
@@ -94,6 +103,7 @@ class ModuleRunnerTests(unittest.TestCase):
                     "evidence": {
                         "item_id": "U-01",
                         "module_version": "unix-2026.1",
+                        "observed_at": "2026-11-29T00:00:00Z",
                         "os": {"distro": "rocky", "version_id": "9.4"},
                         "password_protected": True,
                     },
@@ -106,10 +116,86 @@ class ModuleRunnerTests(unittest.TestCase):
         self.assertIs(result.current_value["password_policy_enabled"], False)
         self.assertIs(result.evidence["password_protected"], True)
 
+    def test_invalid_result_preserves_module_output_error_contract(self) -> None:
+        with self.assertRaises(ModuleOutputError):
+            self.runner._parse_check_result(
+                '{"item_id":"U-01","status":"GOOD"}',
+                "U-01",
+            )
+
     def test_u01_is_selected_from_local_manifest(self) -> None:
         planned = self.runner.prepare_item("U-01", Action.CHECK)
         self.assertEqual(planned.item_id, "U-01")
         self.assertEqual(planned.module_path.name, "U-01.sh")
+
+    def test_allowlisted_items_use_injected_privileged_check_client(self) -> None:
+        class FakePrivilegedClient:
+            def __init__(self):
+                self.calls = []
+
+            def execute_check(self, item_id, detected_os):
+                self.calls.append((item_id, detected_os))
+                return CheckResult(
+                    item_id=item_id,
+                    status=ResultStatus.GOOD,
+                    review_state=ReviewState.NOT_REQUIRED,
+                    current_value={},
+                    evidence={},
+                )
+
+        helper = FakePrivilegedClient()
+        runner = ModuleRunner(self.runner.manifest, self.runner.os_info, helper)
+        with patch("os_guard_agent.module_runner.os.access", return_value=True):
+            for item_id in sorted(ALLOWED_CHECK_ITEMS):
+                planned = runner.prepare_item(item_id, Action.CHECK)
+                result = runner.execute_check(planned)
+                self.assertEqual(result.item_id, item_id)
+
+        self.assertEqual(
+            helper.calls,
+            [(item_id, self.runner.os_info) for item_id in sorted(ALLOWED_CHECK_ITEMS)],
+        )
+
+    def test_non_allowlisted_item_does_not_use_privileged_client(self) -> None:
+        class FailingPrivilegedClient:
+            def execute_check(self, _item_id, _detected_os):
+                raise AssertionError("non-allowlisted CHECK reached Helper")
+
+        runner = ModuleRunner(
+            self.runner.manifest,
+            self.runner.os_info,
+            FailingPrivilegedClient(),
+        )
+        planned = runner.prepare_item("U-02", Action.CHECK)
+        completed = subprocess.CompletedProcess(
+            [str(planned.module_path)],
+            0,
+            json.dumps(
+                {
+                    "item_id": "U-02",
+                    "status": "GOOD",
+                    "review_state": "NOT_REQUIRED",
+                    "current_value": {},
+                    "evidence": {
+                        "item_id": "U-02",
+                        "module_version": "unix-2026.1",
+                        "observed_at": "2026-11-29T00:00:00Z",
+                        "os": {"distro": "rocky", "version_id": "9.4"},
+                    },
+                    "error": None,
+                }
+            ),
+            "",
+        )
+        with (
+            patch("os_guard_agent.module_runner.os.access", return_value=True),
+            patch(
+                "os_guard_agent.module_runner.subprocess.run",
+                return_value=completed,
+            ),
+        ):
+            result = runner.execute_check(planned)
+        self.assertEqual(result.item_id, "U-02")
 
     def test_unregistered_item_is_rejected(self) -> None:
         with self.assertRaisesRegex(ManifestError, "not registered"):
@@ -136,6 +222,7 @@ class ModuleRunnerTests(unittest.TestCase):
                     "evidence": {
                         "item_id": "U-01",
                         "module_version": "unix-2026.1",
+                        "observed_at": "2026-11-29T00:00:00Z",
                         "os": {"distro": "rocky", "version_id": "9.4"},
                     },
                     "error": None,

@@ -56,7 +56,7 @@ def test_preflight_collects_local_results_without_central_ready(tmp_path):
         report, "LOCAL_SERVICE_START_CONDITION"
     ).detail
     assert probe(report, "LOCAL_CA_TRUST").status == "NOT_TESTED"
-    assert probe(report, "LOCAL_PRIVILEGED_HELPER").status == "PENDING"
+    assert probe(report, "LOCAL_PRIVILEGED_HELPER").status == "PASS"
 
 
 def test_service_preflight_requires_a_reloadable_credential(tmp_path):
@@ -112,9 +112,19 @@ def test_missing_systemd_unit_is_auto_recoverable_failure(tmp_path):
 def test_unapproved_helper_presence_is_blocking(tmp_path):
     root = installed_fixture(tmp_path)
     helper = root / "usr/libexec/os-guard-check-helper"
-    helper.parent.mkdir(parents=True)
+    helper.parent.mkdir(parents=True, exist_ok=True)
     helper.write_text("unapproved", encoding="utf-8")
     report = run_preflight(options(root))
+    assert probe(report, "LOCAL_PRIVILEGED_HELPER").status == "FAIL"
+
+
+def test_non_executable_helper_is_blocking(tmp_path):
+    root = installed_fixture(tmp_path)
+    helper = root / "usr/libexec/os-guard-check-helper"
+    helper.chmod(0o644)
+
+    report = run_preflight(options(root, enforce_permissions=True))
+
     assert probe(report, "LOCAL_PRIVILEGED_HELPER").status == "FAIL"
 
 

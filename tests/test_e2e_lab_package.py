@@ -39,11 +39,30 @@ def test_e2e_lab_archive_is_check_only_complete_and_secret_free(tmp_path):
             if name.startswith(f"{prefix}modules/unix/harden/U-")
             and name.endswith(".sh")
         ]
+        wheel_files = [
+            name
+            for name in members
+            if name.startswith(f"{prefix}wheelhouse/") and name.endswith(".whl")
+        ]
         assert len(check_modules) == 67
         assert len(harden_modules) == 42
+        assert len(wheel_files) == 4
+        assert any("cryptography-41.0.7-" in name for name in wheel_files)
+        assert any("tomli-2.5.0-" in name for name in wheel_files)
         assert all(members[name].mode == 0o755 for name in check_modules)
         assert all(members[name].mode == 0o755 for name in harden_modules)
         assert f"{prefix}packaging/runtime-requirements.txt" in members
+        assert f"{prefix}packaging/unix/os-guard-check-helper" in members
+        assert (
+            f"{prefix}packaging/systemd/os-guard-check-helper.service" in members
+        )
+        assert (
+            f"{prefix}packaging/systemd/os-guard-check-helper.socket" in members
+        )
+        assert (
+            f"{prefix}packaging/wheelhouse-ubuntu22-py310-x86_64.sha256"
+            in members
+        )
         assert f"{prefix}docs/unix_server_bundle_contract.md" in members
         manifest_file = archive.extractfile(f"{prefix}modules/manifest.json")
         assert manifest_file is not None

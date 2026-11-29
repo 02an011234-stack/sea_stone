@@ -129,7 +129,13 @@ def test_installer_builds_local_service_layout(tmp_path, distro, version):
     assert (root / "etc/systemd/system/os-guard-agent.service").is_file()
     assert (root / "var/lib/os-guard-agent/outbox").is_dir()
     assert (root / "var/log/os-guard-agent").is_dir()
-    assert not (root / "usr/libexec/os-guard-check-helper").exists()
+    assert (root / "usr/libexec/os-guard-check-helper").is_file()
+    assert (
+        root / "etc/systemd/system/os-guard-check-helper.service"
+    ).is_file()
+    assert (
+        root / "etc/systemd/system/os-guard-check-helper.socket"
+    ).is_file()
 
 
 @pytest.mark.parametrize(
@@ -202,6 +208,47 @@ def test_runtime_uses_isolated_venv_and_offline_wheelhouse(tmp_path):
     )
     assert config_command[0] == "/opt/os-guard-agent/.venv/bin/python"
     assert config_command[-1] == "https://central.example.test/agent-api/v2"
+
+
+def test_installed_configuration_validation_command_executes_with_path(tmp_path):
+    config_path = tmp_path / "agent.toml"
+    shutil.copy2(ROOT / "config/agent.toml.example", config_path)
+    expected_url = "https://os-guard.example.com/agent-api/v2"
+    command = list(
+        UnixInstaller._configuration_validation_command(
+            str(config_path),
+            expected_url,
+        )
+    )
+    command[0] = sys.executable
+    completed = subprocess.run(
+        command,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+    )
+
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_configuration_failure_restores_previous_payload(tmp_path, monkeypatch):
+    root = prepare_root(tmp_path)
+    installer = UnixInstaller(ROOT, root=root, test_mode=True)
+    installer.install()
+    marker = root / "opt/os-guard-agent/existing-release"
+    marker.write_text("previous", encoding="utf-8")
+
+    def fail_configuration(*_args, **_kwargs):
+        raise InstallError("fixture configuration validation failure")
+
+    monkeypatch.setattr(installer, "_install_configuration", fail_configuration)
+    with pytest.raises(InstallError, match="configuration validation failure"):
+        installer.install()
+
+    assert marker.read_text(encoding="utf-8") == "previous"
+    assert not (root / "opt/.os-guard-agent.previous").exists()
 
 
 def test_wheelhouse_rejects_missing_cryptography_and_symlinks(tmp_path):
@@ -315,6 +362,39 @@ def test_systemd_unit_runs_as_unprivileged_account_and_is_sandboxed():
     ):
         assert required in unit
     assert "User=root" not in unit
+
+
+def test_privileged_helper_is_allowlisted_and_socket_sandboxed():
+    service = (
+        ROOT / "packaging/systemd/os-guard-check-helper.service"
+    ).read_text(encoding="utf-8")
+    socket_unit = (
+        ROOT / "packaging/systemd/os-guard-check-helper.socket"
+    ).read_text(encoding="utf-8")
+    helper = (
+        ROOT / "packaging/unix/os-guard-check-helper"
+    ).read_text(encoding="utf-8")
+    for required in (
+        "User=root",
+        "NoNewPrivileges=true",
+        "CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN",
+        "PrivateNetwork=false",
+        "PrivateTmp=false",
+        "ProtectSystem=strict",
+        "ProtectHome=read-only",
+        "ProtectKernelModules=false",
+        "ProtectProc=invisible",
+        "PrivateDevices=true",
+        "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6",
+    ):
+        assert required in service
+    assert "CAP_DAC_OVERRIDE" not in service
+    assert "AmbientCapabilities=CAP_" not in service
+    assert "SocketUser=root" in socket_unit
+    assert "SocketGroup=osguard" in socket_unit
+    assert "SocketMode=0660" in socket_unit
+    assert "DirectoryMode=0755" in socket_unit
+    assert "os_guard_agent.privileged_check_server" in helper
 
 
 def test_reinstall_preserves_configuration_credential_and_outbox(tmp_path):

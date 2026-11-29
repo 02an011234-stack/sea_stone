@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
-
 from . import MODULE_VERSION
+from .check_result_validation import (
+    CheckResultValidationError,
+    validate_check_result,
+)
 from .manifest import Manifest, ManifestError, validate_item_support
-from .models import Action, CheckResult, OsInfo, ResultStatus, ReviewState, Task
+from .models import Action, CheckResult, OsInfo, Task
+from .privileged_check_client import (
+    PrivilegedCheckClient,
+    PrivilegedCheckClientError,
+)
+from .privileged_check import ALLOWED_CHECK_ITEMS
 
 
 class ModuleExecutionError(RuntimeError):
@@ -51,9 +57,15 @@ class ExecutionPlan:
 class ModuleRunner:
     """Validates task-to-module mappings; subprocess execution is intentionally absent."""
 
-    def __init__(self, manifest: Manifest, os_info: OsInfo) -> None:
+    def __init__(
+        self,
+        manifest: Manifest,
+        os_info: OsInfo,
+        privileged_check_client: PrivilegedCheckClient | None = None,
+    ) -> None:
         self.manifest = manifest
         self.os_info = os_info
+        self.privileged_check_client = privileged_check_client
 
     def prepare_task(self, task: Task) -> ExecutionPlan:
         if task.manifest_id != self.manifest.manifest_id:
@@ -120,6 +132,20 @@ class ModuleRunner:
         if not os.access(expected_path, os.X_OK):
             raise ModulePermissionError("trusted module is not executable")
 
+        if (
+            planned_module.item_id in ALLOWED_CHECK_ITEMS
+            and self.privileged_check_client is not None
+        ):
+            try:
+                return self.privileged_check_client.execute_check(
+                    planned_module.item_id,
+                    self.os_info,
+                )
+            except PrivilegedCheckClientError:
+                raise ModuleExecutionError(
+                    "privileged CHECK Helper request failed"
+                ) from None
+
         environment = {
             "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
             "LC_ALL": "C",
@@ -153,52 +179,12 @@ class ModuleRunner:
 
     def _parse_check_result(self, stdout: str, expected_item_id: str) -> CheckResult:
         try:
-            payload = json.loads(stdout)
-        except json.JSONDecodeError:
-            raise ModuleOutputError("module stdout is not a single valid JSON object") from None
-        if not isinstance(payload, Mapping):
-            raise ModuleOutputError("module stdout JSON must be an object")
-
-        if payload.get("item_id") != expected_item_id:
-            raise ModuleOutputError("module result item_id does not match execution plan")
-        raw_status = payload.get("status")
-        try:
-            status = None if raw_status is None else ResultStatus(raw_status)
-        except ValueError:
-            raise ModuleOutputError("module result status is invalid") from None
-        try:
-            review_state = ReviewState(payload.get("review_state"))
-        except ValueError:
-            raise ModuleOutputError("module result review_state is invalid") from None
-
-        current_value = payload.get("current_value")
-        evidence = payload.get("evidence")
-        error = payload.get("error")
-        if not isinstance(current_value, Mapping) or not isinstance(evidence, Mapping):
-            raise ModuleOutputError("module result current_value or evidence is invalid")
-        if error is not None and not isinstance(error, Mapping):
-            raise ModuleOutputError("module result error is invalid")
-        if evidence.get("item_id") != expected_item_id:
-            raise ModuleOutputError("evidence item_id does not match execution plan")
-        if evidence.get("module_version") != MODULE_VERSION:
-            raise ModuleOutputError("evidence module_version does not match Agent")
-        evidence_os = evidence.get("os")
-        if not isinstance(evidence_os, Mapping) or (
-            evidence_os.get("distro") != self.os_info.distro
-            or evidence_os.get("version_id") != self.os_info.version_id
-        ):
-            raise ModuleOutputError("evidence OS does not match local detection")
-
-        normalized_evidence = dict(evidence)
-        # Kernel identity comes from the Agent's local OS detection rather than
-        # module-controlled output, keeping Evidence consistent across modules.
-        normalized_evidence["kernel"] = self.os_info.kernel
-
-        return CheckResult(
-            item_id=expected_item_id,
-            status=status,
-            review_state=review_state,
-            current_value=dict(current_value),
-            evidence=normalized_evidence,
-            error=None if error is None else dict(error),
-        )
+            return validate_check_result(
+                stdout,
+                expected_item_id,
+                self.os_info,
+            )
+        except CheckResultValidationError as exc:
+            # Preserve ModuleRunner's public exception type while sharing the
+            # validation rules with privileged CHECK execution.
+            raise ModuleOutputError(str(exc)) from None

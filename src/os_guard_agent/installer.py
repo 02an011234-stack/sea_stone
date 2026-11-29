@@ -1,7 +1,7 @@
 """Root-run local installer for the OS Guard Unix Agent.
 
-This module only prepares local product resources.  Enrollment, CA bootstrap,
-installation reporting, and privileged CHECK execution remain separate gates.
+This module prepares local product resources. Privileged CHECK remains a
+separate socket-activated service with a fixed local allowlist.
 """
 
 from __future__ import annotations
@@ -39,6 +39,9 @@ except ImportError:  # pragma: no cover - Windows test host
 SERVICE_USER = "osguard"
 SERVICE_GROUP = "osguard"
 UNIT_NAME = "os-guard-agent.service"
+HELPER_SERVICE_NAME = "os-guard-check-helper.service"
+HELPER_SOCKET_NAME = "os-guard-check-helper.socket"
+HELPER_PATH = "/usr/libexec/os-guard-check-helper"
 CREDENTIAL_PATH = "/var/lib/os-guard-agent/credentials.json"
 CA_CERTIFICATE_PATH = "/etc/os-guard-agent/os-guard-ca.crt"
 BUNDLED_REGISTRATION = Path("registration/registration.json")
@@ -156,8 +159,11 @@ class UnixInstaller:
             self.source / "modules" / "manifest.json",
             self.source / "config" / "agent.toml.example",
             self.source / "packaging" / "systemd" / UNIT_NAME,
+            self.source / "packaging" / "systemd" / HELPER_SERVICE_NAME,
+            self.source / "packaging" / "systemd" / HELPER_SOCKET_NAME,
             self.source / "packaging" / "unix" / "os-guard-agent",
             self.source / "packaging" / "unix" / "os-guard-preflight",
+            self.source / "packaging" / "unix" / "os-guard-check-helper",
             self.source / RUNTIME_REQUIREMENTS,
             self.source / "pyproject.toml",
         )
@@ -378,8 +384,9 @@ class UnixInstaller:
     ) -> tuple[str, ...]:
         validation_code = (
             "import sys; "
+            "from pathlib import Path; "
             "from os_guard_agent.config import load_config; "
-            "configured = load_config(sys.argv[1]).central_server_url; "
+            "configured = load_config(Path(sys.argv[1])).central_server_url; "
             "raise SystemExit(0 if configured == sys.argv[2] else 1)"
         )
         return (
@@ -659,16 +666,34 @@ class UnixInstaller:
             if not self.test_mode and service_uid is not None and service_gid is not None:
                 os.chown(path, service_uid, service_gid)
 
-    def _install_unit(self) -> None:
-        unit_path = self._path(f"/etc/systemd/system/{UNIT_NAME}")
-        self._reject_symlink_components(unit_path.parent)
-        unit_path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-        if unit_path.is_symlink():
-            raise InstallError("systemd unit path must not be a symbolic link")
-        shutil.copy2(self.source / "packaging" / "systemd" / UNIT_NAME, unit_path)
-        unit_path.chmod(0o644)
+    def _install_units_and_helper(self) -> None:
+        unit_directory = self._path("/etc/systemd/system")
+        self._reject_symlink_components(unit_directory)
+        unit_directory.mkdir(mode=0o755, parents=True, exist_ok=True)
+        for unit_name in (UNIT_NAME, HELPER_SERVICE_NAME, HELPER_SOCKET_NAME):
+            unit_path = unit_directory / unit_name
+            if unit_path.is_symlink():
+                raise InstallError("systemd unit path must not be a symbolic link")
+            shutil.copy2(
+                self.source / "packaging" / "systemd" / unit_name,
+                unit_path,
+            )
+            unit_path.chmod(0o644)
+            if not self.test_mode:
+                os.chown(unit_path, 0, 0)
+
+        helper_path = self._path(HELPER_PATH)
+        self._reject_symlink_components(helper_path.parent)
+        helper_path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        if helper_path.is_symlink():
+            raise InstallError("Helper path must not be a symbolic link")
+        shutil.copy2(
+            self.source / "packaging" / "unix" / "os-guard-check-helper",
+            helper_path,
+        )
+        helper_path.chmod(0o755)
         if not self.test_mode:
-            os.chown(unit_path, 0, 0)
+            os.chown(helper_path, 0, 0)
 
     def _configure_systemd(self) -> tuple[bool, bool]:
         if self.test_mode:
@@ -677,9 +702,17 @@ class UnixInstaller:
             link = wants / UNIT_NAME
             if not link.exists():
                 link.write_text("fixture-enabled\n", encoding="utf-8")
+            socket_wants = self._path("/etc/systemd/system/sockets.target.wants")
+            socket_wants.mkdir(mode=0o755, parents=True, exist_ok=True)
+            helper_link = socket_wants / HELPER_SOCKET_NAME
+            if not helper_link.exists():
+                helper_link.write_text("fixture-enabled\n", encoding="utf-8")
             return True, False
         self.command_runner(("/usr/bin/systemctl", "daemon-reload"))
         self.command_runner(("/usr/bin/systemctl", "enable", UNIT_NAME))
+        self.command_runner(
+            ("/usr/bin/systemctl", "enable", "--now", HELPER_SOCKET_NAME)
+        )
         return True, False
 
     def _registration_owner_uids(self) -> set[int]:
@@ -898,7 +931,7 @@ class UnixInstaller:
                 registration.ca_sha256_fingerprint if registration is not None else None,
             )
             self._install_state(service_uid, service_gid)
-            self._install_unit()
+            self._install_units_and_helper()
             service_enabled, service_started = self._configure_systemd()
             preflight_status = self._run_post_install_preflight(service_uid, service_gid)
             self._finish_payload_install(backup)
@@ -1037,9 +1070,16 @@ class UnixInstaller:
             raise InstallError("uninstallation requires root privileges")
         if not self.test_mode:
             self.command_runner(("/usr/bin/systemctl", "disable", "--now", UNIT_NAME))
+            self.command_runner(
+                ("/usr/bin/systemctl", "disable", "--now", HELPER_SOCKET_NAME)
+            )
         for absolute in (
             "/etc/systemd/system/multi-user.target.wants/os-guard-agent.service",
+            "/etc/systemd/system/sockets.target.wants/os-guard-check-helper.socket",
             "/etc/systemd/system/os-guard-agent.service",
+            "/etc/systemd/system/os-guard-check-helper.service",
+            "/etc/systemd/system/os-guard-check-helper.socket",
+            HELPER_PATH,
             "/opt/os-guard-agent",
         ):
             path = self._path(absolute)

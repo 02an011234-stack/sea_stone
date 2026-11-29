@@ -1,0 +1,5 @@
+# Ubuntu 22.04 x86_64 / CPython 3.10 offline runtime baseline.
+cryptography==41.0.7
+cffi==2.1.1
+pycparser==3.11
+tomli==2.5.0
